@@ -20,7 +20,7 @@ Validate the v0.2.3 durable queue against a real PostgreSQL server and exercise 
 
 ## Verification gates
 
-- [ ] GitHub Actions PostgreSQL 16 integration suite passes.
+- [ ] GitHub Actions PostgreSQL 16 integration suite passes (six integration scenarios).
 - [ ] Full workspace typecheck, test and build passes.
 - [ ] No skipped PostgreSQL tests in CI.
 - [ ] Repeat concurrency suite to check for intermittent duplicate claims.

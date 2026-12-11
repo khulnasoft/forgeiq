@@ -200,14 +200,16 @@ integrationTest("allows multiple real PostgreSQL workers to claim distinct jobs 
   const claims = await Promise.all(
     Array.from({ length: total }, (_, index) => adapter.claim("parallel-worker-" + index))
   );
-  const claimed = claims.filter((item) => item !== null);
+  const claimed = claims.flatMap((item, index) => item
+    ? [{ item, workerId: "parallel-worker-" + index }]
+    : []);
 
   assert.equal(claimed.length, total);
-  assert.equal(new Set(claimed.map((item) => item.id)).size, total);
-  assert.equal(new Set(claimed.map((item) => item.deliveryId)).size, total);
+  assert.equal(new Set(claimed.map(({ item }) => item.id)).size, total);
+  assert.equal(new Set(claimed.map(({ item }) => item.deliveryId)).size, total);
 
   const acknowledgements = await Promise.all(
-    claimed.map((item, index) => adapter.ack(item.id, "parallel-worker-" + claims.indexOf(item)))
+    claimed.map(({ item, workerId }) => adapter.ack(item.id, workerId))
   );
   assert.ok(acknowledgements.every(Boolean));
 });
@@ -259,6 +261,32 @@ integrationTest("dead-letters expired exhausted leases and supports operator rep
   assert.ok(replay);
   assert.equal(replay.attempts, 1);
   assert.equal(await adapter.ack(replay.id, "worker-replay"), true);
+});
+
+
+integrationTest("reschedules transient failures and dead-letters after the attempt ceiling", async () => {
+  await resetTables();
+  const adapter = requiredQueue();
+  await adapter.enqueue(reviewJob("retry-budget"));
+
+  const first = await adapter.claim("retry-worker", { maxAttempts: 2 });
+  assert.ok(first);
+  assert.equal(await adapter.retry(first.id, "retry-worker", "GITHUB_RATE_LIMIT", {
+    maxAttempts: 2,
+    delayMs: 0
+  }), "queued");
+
+  const second = await adapter.claim("retry-worker", { maxAttempts: 2 });
+  assert.ok(second);
+  assert.equal(second.attempts, 2);
+  assert.equal(await adapter.retry(second.id, "retry-worker", "GITHUB_RATE_LIMIT", {
+    maxAttempts: 2,
+    delayMs: 0
+  }), "dead_letter");
+
+  const deadLetters = await adapter.listDeadLetters();
+  assert.equal(deadLetters.length, 1);
+  assert.equal(deadLetters[0]?.failureCode, "GITHUB_RATE_LIMIT");
 });
 
 integrationTest("runs a signed webhook through PostgreSQL queue, review worker and publication acknowledgement", async () => {

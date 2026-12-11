@@ -4,7 +4,7 @@
 
 ### Added
 
-- Added real PostgreSQL integration tests for concurrent delivery deduplication, multi-worker claims, lease recovery, dead-letter replay and webhook-to-review orchestration.
+- Added six real PostgreSQL integration scenarios for concurrent delivery deduplication, multi-worker claims, lease recovery, retry budgets, dead-letter replay and webhook-to-review orchestration.
 - Updated GitHub Actions verification to run against a PostgreSQL 16 service container.
 - Added a scoped `pg` development dependency for the integration test transport; the production library continues to accept a host-provided pool through its structural interface.
 

@@ -67,6 +67,7 @@ The reviewer can run five sequential specialist passes:
 - Generates GitHub App RS256 JWTs and exchanges them for short-lived installation tokens.
 - Fetches pull request metadata and paginated file patches through an injectable REST client.
 - Provides a PostgreSQL-backed webhook inbox and review-job queue with delivery deduplication, `SKIP LOCKED` leases, retries and dead-letter replay.
+- Runs real PostgreSQL integration tests in CI for concurrent claims, lease recovery and end-to-end webhook-to-review processing.
 - Provides `forgeiq github-pr` with environment-only token input.
 
 ## Requirements and installation

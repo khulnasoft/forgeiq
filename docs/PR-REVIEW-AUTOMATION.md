@@ -159,4 +159,4 @@ async function runWorkerOnce() {
 - `listDeadLetters` supports operator inspection; `requeueDeadLetter` explicitly replays an item and resets its attempt count.
 - Completed and dead-letter records are retained; archive/retention policy is a host operations decision.
 
-The adapter is PostgreSQL-specific and depends only on a small structural `PgPoolLike` interface, allowing the host to provide a compatible pool. Apply the migration before use. PostgreSQL integration and multi-process concurrency tests must be run against the deployment's supported PostgreSQL version before production rollout.
+The adapter is PostgreSQL-specific and depends only on a small structural `PgPoolLike` interface, allowing the host to provide a compatible pool. Apply the migration before use. The v0.2.4 CI suite runs real integration tests against PostgreSQL 16, including concurrent workers and lease recovery. Production rollout should still validate the exact PostgreSQL version, connection-pool settings and transaction policy used by the deployment. The suite mocks GitHub REST calls and does not submit real reviews.

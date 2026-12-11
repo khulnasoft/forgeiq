@@ -69,7 +69,7 @@ If the host needs to construct credentials itself, `createGitHubInstallationToke
 
 ## Queue reliability contract
 
-The `PostgresGitHubReviewQueue` adapter provides durable enqueue/deduplication, atomic row-lock claims with `SKIP LOCKED`, expiring leases, heartbeats, bounded retry, dead-letter listing and explicit replay. Apply its SQL migration first. The host is still responsible for worker polling/supervision and retry delay policy.
+The `PostgresGitHubReviewQueue` adapter provides durable enqueue/deduplication, atomic row-lock claims with `SKIP LOCKED`, expiring leases, heartbeats, bounded retry, dead-letter listing and explicit replay. Apply its SQL migration first. v0.2.4 runs real PostgreSQL 16 integration tests for concurrent claims, expired leases, dead-letter replay and webhook-to-worker orchestration. The host is still responsible for worker polling/supervision and retry delay policy.
 
 The host queue must provide:
 - Durable enqueue with unique delivery IDs.

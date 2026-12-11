@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.2.4 — PostgreSQL Acceptance & Multi-worker Reliability (in progress)
+
+### Added
+
+- Added real PostgreSQL integration tests for concurrent delivery deduplication, multi-worker claims, lease recovery, dead-letter replay and webhook-to-review orchestration.
+- Updated GitHub Actions verification to run against a PostgreSQL 16 service container.
+- Added a scoped `pg` development dependency for the integration test transport; the production library continues to accept a host-provided pool through its structural interface.
+
+### Verification status
+
+- CI results and live PostgreSQL integration outcomes are pending the feature-branch workflow run.
+- Production PostgreSQL version compatibility and live GitHub App review publication remain separate deployment acceptance checks.
+
 ## 0.2.3 — Durable GitHub Review Queue (in progress)
 
 ### Added

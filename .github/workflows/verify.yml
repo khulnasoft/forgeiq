@@ -20,6 +20,22 @@ jobs:
     name: Typecheck, test and build
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: forgeiq
+          POSTGRES_PASSWORD: forgeiq
+          POSTGRES_DB: forgeiq_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U forgeiq -d forgeiq_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      FORGEIQ_POSTGRES_URL: postgresql://forgeiq:forgeiq@localhost:5432/forgeiq_test
     steps:
       - name: Checkout
         uses: actions/checkout@v4

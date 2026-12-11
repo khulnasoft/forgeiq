@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import type { GitHubPullRequestReviewJob } from "./worker.js";
 
 export interface PgQueryResult<Row extends Record<string, unknown> = Record<string, unknown>> {
@@ -27,6 +28,32 @@ export class GitHubReviewQueueError extends Error {
 
 export type GitHubReviewQueueState = "queued" | "leased" | "completed" | "dead_letter";
 
+/**
+ * Fixed failure codes that may be persisted by `retry`.
+ * Callers must map exceptions to one of these codes; raw exception text is never stored.
+ */
+export const GITHUB_REVIEW_FAILURE_CODES = [
+  "WORKER_FAILURE",
+  "ANALYSIS_FAILED",
+  "TOKEN_EXCHANGE_FAILED",
+  "PULL_REQUEST_FETCH_FAILED",
+  "PUBLISH_FAILED",
+  "GITHUB_RATE_LIMIT",
+  "GITHUB_AUTH_FAILED",
+  "GITHUB_NOT_FOUND",
+  "GITHUB_API_FAILED",
+  "HTTP_5XX",
+  "NETWORK_ERROR",
+  "TIMEOUT",
+  "INVALID_JOB",
+  "LEASE_LOST",
+  "STALE_ATTEMPT"
+] as const;
+
+export type GitHubReviewFailureCode = (typeof GITHUB_REVIEW_FAILURE_CODES)[number];
+
+const GITHUB_REVIEW_FAILURE_CODE_SET: ReadonlySet<string> = new Set(GITHUB_REVIEW_FAILURE_CODES);
+
 export interface ClaimGitHubReviewJobOptions {
   leaseMs?: number;
   maxAttempts?: number;
@@ -43,15 +70,24 @@ export interface ClaimedGitHubReviewJob {
   job: GitHubPullRequestReviewJob;
   attempts: number;
   leaseExpiresAt: string;
+  /** Unique fencing token that proves ownership of this specific lease. */
+  fencingToken: string;
+  /** Alias for fencingToken. */
+  leaseToken: string;
+  /** Alias for fencingToken, for callers that model claims as generations. */
+  leaseGeneration: string;
 }
 
 export interface DeadLetteredGitHubReviewJob {
   id: string;
   deliveryId: string;
-  job: GitHubPullRequestReviewJob;
+  /** Null when the stored payload itself is malformed and cannot be reconstructed. */
+  job: GitHubPullRequestReviewJob | null;
   attempts: number;
   failureCode: string | null;
   deadLetteredAt: string;
+  /** True when the dead-letter row was created because its payload was invalid. */
+  invalidPayload?: boolean;
 }
 
 interface QueueJobRow extends Record<string, unknown> {
@@ -60,6 +96,7 @@ interface QueueJobRow extends Record<string, unknown> {
   payload: unknown;
   attempts: number;
   locked_until?: Date | string | null;
+  fencing_token?: string | null;
   last_error_code?: string | null;
   dead_lettered_at?: Date | string | null;
 }
@@ -80,6 +117,13 @@ function requiredString(value: unknown, field: string): string {
 function requiredPositiveInteger(value: unknown, field: string): number {
   if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1) {
     throw new GitHubReviewQueueError("Invalid review queue job: " + field + " must be a positive integer.");
+  }
+  return value;
+}
+
+function requiredNonNegativeInteger(value: unknown, field: string): number {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
+    throw new GitHubReviewQueueError("Invalid review queue job: " + field + " must be a non-negative integer.");
   }
   return value;
 }
@@ -170,6 +214,17 @@ function deserializeJob(payload: unknown, deliveryId: string): GitHubPullRequest
   return job;
 }
 
+/**
+ * Deterministic serialization key for all work targeting one pull-request head.
+ * Different repositories, pull requests or head commits may run concurrently.
+ */
+export function githubReviewHeadKey(job: GitHubPullRequestReviewJob): string {
+  const repository = job.event.repository.fullName.toLowerCase();
+  const number = job.event.pullRequest.number;
+  const headSha = job.event.pullRequest.headSha;
+  return repository + "#" + number + "@" + headSha;
+}
+
 function rowId(value: unknown): string {
   if ((typeof value !== "string" && typeof value !== "number") || String(value).length === 0) {
     throw new GitHubReviewQueueError("PostgreSQL returned an invalid review queue job ID.");
@@ -190,6 +245,13 @@ function validateWorkerId(workerId: string): string {
     throw new GitHubReviewQueueError("workerId must be 1–128 safe identifier characters.");
   }
   return workerId;
+}
+
+function normalizeFencingToken(value: string | number): string {
+  if ((typeof value !== "string" && typeof value !== "number") || String(value).trim().length === 0) {
+    throw new GitHubReviewQueueError("A valid fencing token from claim() is required for lease updates.");
+  }
+  return String(value);
 }
 
 function validateLeaseMs(value: number): number {
@@ -213,11 +275,13 @@ function validateDelayMs(value: number): number {
   return value;
 }
 
-function validateFailureCode(value: string): string {
-  if (!/^[A-Z0-9][A-Z0-9_.:-]{0,63}$/.test(value)) {
-    throw new GitHubReviewQueueError("failureCode must be a short uppercase code; do not store raw error text.");
+function validateFailureCode(value: string): GitHubReviewFailureCode {
+  if (!GITHUB_REVIEW_FAILURE_CODE_SET.has(value)) {
+    throw new GitHubReviewQueueError(
+      "failureCode must be one of the fixed GitHub review failure codes; do not store raw error text."
+    );
   }
-  return value;
+  return value as GitHubReviewFailureCode;
 }
 
 async function withClient<T>(pool: PgPoolLike, action: (client: PgConnectionLike) => Promise<T>): Promise<T> {
@@ -291,71 +355,114 @@ export class PostgresGitHubReviewQueue {
          SET state = 'dead_letter',
              locked_by = NULL,
              locked_until = NULL,
+             fencing_token = NULL,
              last_error_code = 'LEASE_EXHAUSTED',
-             dead_lettered_at = NOW(),
-             updated_at = NOW()
+             dead_lettered_at = clock_timestamp(),
+             updated_at = clock_timestamp()
          WHERE state = 'leased'
-           AND locked_until <= NOW()
+           AND locked_until <= clock_timestamp()
            AND attempts >= $1`,
         [maxAttempts]
       );
 
-      const candidates = await client.query<QueueJobRow>(
-        `SELECT id, delivery_id, payload, attempts
-         FROM forgeiq_github_review_jobs
-         WHERE (state = 'queued' AND available_at <= NOW())
-            OR (state = 'leased' AND locked_until <= NOW() AND attempts < $1)
-         ORDER BY available_at ASC, created_at ASC, id ASC
-         LIMIT 1
-         FOR UPDATE SKIP LOCKED`,
-        [maxAttempts]
-      );
-      const candidate = candidates.rows[0];
-      if (!candidate) return null;
+      for (;;) {
+        const candidates = await client.query<QueueJobRow>(
+          `SELECT id, delivery_id, payload, attempts
+           FROM forgeiq_github_review_jobs
+           WHERE (state = 'queued' AND available_at <= clock_timestamp() AND attempts < $1)
+              OR (state = 'leased' AND locked_until <= clock_timestamp() AND attempts < $1)
+           ORDER BY available_at ASC, created_at ASC, id ASC
+           LIMIT 1
+           FOR UPDATE SKIP LOCKED`,
+          [maxAttempts]
+        );
+        const candidate = candidates.rows[0];
+        if (!candidate) return null;
 
-      const claimed = await client.query<QueueJobRow>(
-        `UPDATE forgeiq_github_review_jobs
-         SET state = 'leased',
-             attempts = attempts + 1,
-             locked_by = $2,
-             locked_until = NOW() + ($3 * INTERVAL '1 millisecond'),
-             updated_at = NOW()
-         WHERE id = $1
-         RETURNING id, delivery_id, payload, attempts, locked_until`,
-        [candidate.id, workerId, leaseMs]
-      );
-      const row = claimed.rows[0];
-      if (!row) throw new GitHubReviewQueueError("The selected review queue job could not be leased.");
+        const parsed = (() => {
+          try {
+            const deliveryId = requiredString(candidate.delivery_id, "delivery_id");
+            return { deliveryId, job: deserializeJob(candidate.payload, deliveryId) };
+          } catch (error) {
+            if (error instanceof GitHubReviewQueueError) return null;
+            throw error;
+          }
+        })();
 
-      const deliveryId = requiredString(row.delivery_id, "delivery_id");
-      return {
-        id: rowId(row.id),
-        deliveryId,
-        job: deserializeJob(row.payload, deliveryId),
-        attempts: requiredPositiveInteger(row.attempts, "attempts"),
-        leaseExpiresAt: timestamp(row.locked_until, "locked_until")
-      };
+        if (!parsed) {
+          // Keep a malformed row from blocking every later job. Dead-letter it inside the
+          // same transaction, commit that transition, and continue with the next candidate.
+          await client.query(
+            `UPDATE forgeiq_github_review_jobs
+             SET state = 'dead_letter',
+                 locked_by = NULL,
+                 locked_until = NULL,
+                 fencing_token = NULL,
+                 last_error_code = 'INVALID_JOB',
+                 dead_lettered_at = clock_timestamp(),
+                 updated_at = clock_timestamp()
+             WHERE id = $1 AND state IN ('queued', 'leased')`,
+            [candidate.id]
+          );
+          continue;
+        }
+
+        const fencingToken = randomUUID();
+        const claimed = await client.query<QueueJobRow>(
+          `UPDATE forgeiq_github_review_jobs
+           SET state = 'leased',
+               attempts = attempts + 1,
+               locked_by = $2,
+               locked_until = clock_timestamp() + ($3 * INTERVAL '1 millisecond'),
+               fencing_token = $4,
+               updated_at = clock_timestamp()
+           WHERE id = $1
+           RETURNING id, delivery_id, payload, attempts, locked_until, fencing_token`,
+          [candidate.id, workerId, leaseMs, fencingToken]
+        );
+        const row = claimed.rows[0];
+        if (!row) throw new GitHubReviewQueueError("The selected review queue job could not be leased.");
+
+        const storedFencingToken = requiredString(row.fencing_token, "fencing_token");
+        return {
+          id: rowId(row.id),
+          deliveryId: parsed.deliveryId,
+          job: parsed.job,
+          attempts: requiredPositiveInteger(row.attempts, "attempts"),
+          leaseExpiresAt: timestamp(row.locked_until, "locked_until"),
+          fencingToken: storedFencingToken,
+          leaseToken: storedFencingToken,
+          leaseGeneration: storedFencingToken
+        };
+      }
     });
   }
 
-  /** Completes a job only while the caller still owns an unexpired lease. */
-  async ack(jobIdInput: string, workerIdInput: string): Promise<boolean> {
+  /** Completes a job only while the caller still owns an unexpired, fenced lease. */
+  async ack(
+    jobIdInput: string,
+    workerIdInput: string,
+    fencingTokenInput: string | number
+  ): Promise<boolean> {
     const jobId = rowId(jobIdInput);
     const workerId = validateWorkerId(workerIdInput);
+    const fencingToken = normalizeFencingToken(fencingTokenInput);
     return withClient(this.pool, async (client) => {
       const result = await client.query<{ id: string }>(
         `UPDATE forgeiq_github_review_jobs
          SET state = 'completed',
              locked_by = NULL,
              locked_until = NULL,
+             fencing_token = NULL,
              completed_at = NOW(),
              updated_at = NOW()
          WHERE id = $1
            AND state = 'leased'
            AND locked_by = $2
-           AND locked_until > NOW()
+           AND fencing_token = $3
+           AND locked_until > clock_timestamp()
          RETURNING id`,
-        [jobId, workerId]
+        [jobId, workerId, fencingToken]
       );
       return result.rows.length > 0;
     });
@@ -365,11 +472,13 @@ export class PostgresGitHubReviewQueue {
   async retry(
     jobIdInput: string,
     workerIdInput: string,
+    fencingTokenInput: string | number,
     failureCodeInput: string,
     options: RetryGitHubReviewJobOptions = {}
   ): Promise<"queued" | "dead_letter" | "lease_lost"> {
     const jobId = rowId(jobIdInput);
     const workerId = validateWorkerId(workerIdInput);
+    const fencingToken = normalizeFencingToken(fencingTokenInput);
     const failureCode = validateFailureCode(failureCodeInput);
     const maxAttempts = validateMaxAttempts(options.maxAttempts ?? 5);
     const delayMs = validateDelayMs(options.delayMs ?? 5_000);
@@ -377,43 +486,83 @@ export class PostgresGitHubReviewQueue {
     return withClient(this.pool, async (client) => {
       const result = await client.query<{ state: "queued" | "dead_letter" }>(
         `UPDATE forgeiq_github_review_jobs
-         SET state = CASE WHEN attempts >= $3 THEN 'dead_letter' ELSE 'queued' END,
-             available_at = CASE WHEN attempts >= $3 THEN available_at
-                                 ELSE NOW() + ($4 * INTERVAL '1 millisecond') END,
+         SET state = CASE WHEN attempts >= $4 THEN 'dead_letter' ELSE 'queued' END,
+             available_at = CASE WHEN attempts >= $4 THEN available_at
+                                 ELSE clock_timestamp() + ($5 * INTERVAL '1 millisecond') END,
              locked_by = NULL,
              locked_until = NULL,
-             last_error_code = $5,
-             dead_lettered_at = CASE WHEN attempts >= $3 THEN NOW() ELSE NULL END,
-             updated_at = NOW()
+             fencing_token = NULL,
+             last_error_code = $6,
+             dead_lettered_at = CASE WHEN attempts >= $4 THEN clock_timestamp() ELSE NULL END,
+             updated_at = clock_timestamp()
          WHERE id = $1
            AND state = 'leased'
            AND locked_by = $2
-           AND locked_until > NOW()
+           AND fencing_token = $3
+           AND locked_until > clock_timestamp()
          RETURNING state`,
-        [jobId, workerId, maxAttempts, delayMs, failureCode]
+        [jobId, workerId, fencingToken, maxAttempts, delayMs, failureCode]
       );
       return result.rows[0]?.state ?? "lease_lost";
     });
   }
 
-  /** Extends an active lease, returning false if it expired or another worker owns it. */
-  async heartbeat(jobIdInput: string, workerIdInput: string, leaseMsInput = 120_000): Promise<boolean> {
+  /** Extends an active fenced lease, returning false if it expired or ownership changed. */
+  async heartbeat(
+    jobIdInput: string,
+    workerIdInput: string,
+    fencingTokenInput: string | number,
+    leaseMsInput = 120_000
+  ): Promise<boolean> {
     const jobId = rowId(jobIdInput);
     const workerId = validateWorkerId(workerIdInput);
+    const fencingToken = normalizeFencingToken(fencingTokenInput);
     const leaseMs = validateLeaseMs(leaseMsInput);
     return withClient(this.pool, async (client) => {
       const result = await client.query<{ id: string }>(
         `UPDATE forgeiq_github_review_jobs
-         SET locked_until = NOW() + ($3 * INTERVAL '1 millisecond'),
-             updated_at = NOW()
+         SET locked_until = clock_timestamp() + ($4 * INTERVAL '1 millisecond'),
+             updated_at = clock_timestamp()
          WHERE id = $1
            AND state = 'leased'
            AND locked_by = $2
-           AND locked_until > NOW()
+           AND fencing_token = $3
+           AND locked_until > clock_timestamp()
          RETURNING id`,
-        [jobId, workerId, leaseMs]
+        [jobId, workerId, fencingToken, leaseMs]
       );
       return result.rows.length > 0;
+    });
+  }
+
+  /**
+   * Serializes processing and publication for one pull-request head across all workers.
+   * Uses a PostgreSQL session advisory lock, so the pool must allow more than one connection
+   * when callers perform other queue operations inside the locked action.
+   */
+  async withReviewHeadLock<T>(
+    jobInput: GitHubPullRequestReviewJob,
+    action: () => Promise<T>
+  ): Promise<T> {
+    const job = normalizeJob(jobInput);
+    const key = githubReviewHeadKey(job);
+    return withClient(this.pool, async (client) => {
+      await client.query("SELECT pg_advisory_lock(hashtextextended($1, 0))", [key]);
+      try {
+        return await action();
+      } finally {
+        try {
+          await client.query("SELECT pg_advisory_unlock(hashtextextended($1, 0))", [key]);
+        } catch {
+          // A failed unlock usually means the server closed the session. Release any remaining
+          // session locks only if the connection is still usable.
+          try {
+            await client.query("SELECT pg_advisory_unlock_all()");
+          } catch {
+            // The original action result/error already reflects the important outcome.
+          }
+        }
+      }
     });
   }
 
@@ -433,13 +582,20 @@ export class PostgresGitHubReviewQueue {
       );
       return result.rows.map((row) => {
         const deliveryId = requiredString(row.delivery_id, "delivery_id");
+        let job: GitHubPullRequestReviewJob | null = null;
+        try {
+          job = deserializeJob(row.payload, deliveryId);
+        } catch (error) {
+          if (!(error instanceof GitHubReviewQueueError)) throw error;
+        }
         return {
           id: rowId(row.id),
           deliveryId,
-          job: deserializeJob(row.payload, deliveryId),
-          attempts: requiredPositiveInteger(row.attempts, "attempts"),
+          job,
+          attempts: requiredNonNegativeInteger(row.attempts, "attempts"),
           failureCode: typeof row.last_error_code === "string" ? row.last_error_code : null,
-          deadLetteredAt: timestamp(row.dead_lettered_at, "dead_lettered_at")
+          deadLetteredAt: timestamp(row.dead_lettered_at, "dead_lettered_at"),
+          ...(job === null ? { invalidPayload: true } : {})
         };
       });
     });
@@ -456,6 +612,7 @@ export class PostgresGitHubReviewQueue {
              available_at = NOW(),
              locked_by = NULL,
              locked_until = NULL,
+             fencing_token = NULL,
              last_error_code = NULL,
              dead_lettered_at = NULL,
              updated_at = NOW()

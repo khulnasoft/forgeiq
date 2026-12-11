@@ -11,6 +11,7 @@
     },
     "test": {
       "dependsOn": ["build"],
+      "env": ["FORGEIQ_POSTGRES_URL"],
       "outputs": []
     }
   }

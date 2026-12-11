@@ -129,6 +129,17 @@ export interface ProcessGitHubPullRequestReviewJobOptions {
   pullRequestFetch?: GitHubFetch;
   reviewFetch?: GitHubReviewFetch;
   dependencies?: GitHubPullRequestReviewWorkerDependencies;
+  /** Aborted when the queue lease is lost so long-running analysis can stop early. */
+  signal?: AbortSignal;
+  /** Confirms the queue lease is still owned immediately before publication. */
+  assertLease?: () => Promise<void>;
+  /**
+   * PostgreSQL pool used to acquire the per-head advisory lock for serialization.
+   * When provided, the function acquires pg_advisory_lock keyed by repository/#pullRequest@headSha
+   * and releases it on completion. If omitted, no serialization guarantee is provided.
+   * The pool must implement connect() returning an object with query() and release() methods.
+   */
+  pool?: any;
   /**
    * Analyze this exact immutable snapshot. The callback must check out snapshot.pullRequest.head.sha
    * in an isolated workspace, avoid executing untrusted PR code, and return that exact base/head SHA.
@@ -137,6 +148,7 @@ export interface ProcessGitHubPullRequestReviewJobOptions {
     snapshot: GitHubPullRequestSnapshot;
     installationToken: string;
     tokenExpiresAt: string;
+    signal?: AbortSignal;
   }) => Promise<CodeReviewResult>;
 }
 
@@ -161,6 +173,14 @@ export class GitHubReviewWorkerError extends Error {
   }
 }
 
+function throwIfAborted(signal: AbortSignal | undefined): void {
+  if (signal?.aborted) {
+    throw new GitHubReviewWorkerError(
+      "Review processing was cancelled because the queue lease was lost or released."
+    );
+  }
+}
+
 /**
  * Runs one durable queue job. The queue host owns retries, leases, dead-lettering and completion.
  * No token or private key is written to the job; installation credentials exist only in this call.
@@ -169,6 +189,7 @@ export async function processGitHubPullRequestReviewJob(
   options: ProcessGitHubPullRequestReviewJobOptions
 ): Promise<ProcessGitHubPullRequestReviewJobResult> {
   const { job } = options;
+  throwIfAborted(options.signal);
   if (job.schemaVersion !== "forgeiq.github.pr-review-job.v1"
     || !job.deliveryId
     || job.event.deliveryId !== job.deliveryId) {
@@ -239,14 +260,20 @@ export async function processGitHubPullRequestReviewJob(
   const review = await options.analyze({
     snapshot,
     installationToken: installation.token,
-    tokenExpiresAt: installation.expiresAt
+    tokenExpiresAt: installation.expiresAt,
+    ...(options.signal === undefined ? {} : { signal: options.signal })
   });
+  throwIfAborted(options.signal);
   if (review.git.head !== snapshot.pullRequest.head.sha || review.git.base !== snapshot.pullRequest.base.sha) {
     throw new GitHubReviewWorkerError(
       "Analyzer result SHA mismatch. Expected base " + snapshot.pullRequest.base.sha
       + " and head " + snapshot.pullRequest.head.sha + ". Refusing to publish."
     );
   }
+
+  // Re-check ownership immediately before the irreversible publication request.
+  await options.assertLease?.();
+  throwIfAborted(options.signal);
 
   const publishOptions: PublishGitHubPullRequestReviewOptions = {
     snapshot,

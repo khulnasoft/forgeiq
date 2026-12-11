@@ -17,6 +17,7 @@ CREATE TABLE IF NOT EXISTS forgeiq_github_review_jobs (
   available_at timestamptz NOT NULL DEFAULT NOW(),
   locked_by text,
   locked_until timestamptz,
+  fencing_token text,
   last_error_code text,
   created_at timestamptz NOT NULL DEFAULT NOW(),
   updated_at timestamptz NOT NULL DEFAULT NOW(),

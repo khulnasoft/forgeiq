@@ -3,13 +3,14 @@ import { writeFile } from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import type { OutputFormat, GitChangeSet, ReviewSeverity } from "@forgeiq/contracts";
+import { measureChangedLineCoverage, readCoverageReport, renderChangedLineCoverageMarkdown, renderCoverageMarkdown } from "@forgeiq/coverage";
 import { readGitChanges } from "@forgeiq/git";
 import { fetchGitHubPullRequest, renderGitHubPullRequestMarkdown } from "@forgeiq/github";
 import { createRepositoryContextReport, renderMarkdownReport, scanRepository } from "@forgeiq/repository-intel";
 import { OpenAICompatibleReviewProvider, renderCodeReviewMarkdown, reviewRepository } from "@forgeiq/reviewer";
 
 export interface CliOptions {
-  command: "scan" | "analyze" | "review" | "github-pr";
+  command: "scan" | "analyze" | "review" | "github-pr" | "coverage";
   repo: string;
   base?: string;
   head?: string;
@@ -22,6 +23,7 @@ export interface CliOptions {
   repository?: string;
   pullNumber?: number;
   tokenEnv: string;
+  coverageReport?: string | undefined;
   minSeverity?: ReviewSeverity;
   ai: boolean;
   model?: string;
@@ -38,7 +40,7 @@ export interface CliOptions {
 
 const VALUE_OPTIONS = new Set([
   "repo", "base", "head", "format", "out", "max-files", "cache-dir", "owner", "repository", "pull",
-  "token-env", "min-severity", "model", "api-key-env", "base-url", "max-model-calls",
+  "token-env", "coverage-report", "min-severity", "model", "api-key-env", "base-url", "max-model-calls",
   "input-cost-per-1m", "output-cost-per-1m", "timeout-ms", "max-retries", "structured-output", "max-output-tokens"
 ]);
 
@@ -53,8 +55,8 @@ export function parseCliArgs(argv: string[]): CliOptions {
   const args = argv.filter((arg) => arg !== "--");
   const commandToken = args[0] ?? "help";
   if (commandToken === "help" || commandToken === "--help" || commandToken === "-h") throw new Error("HELP");
-  if (commandToken !== "scan" && commandToken !== "analyze" && commandToken !== "review" && commandToken !== "github-pr") {
-    throw new Error(`Unknown command: ${commandToken}. Expected 'scan', 'analyze', 'review', or 'github-pr'.`);
+  if (commandToken !== "scan" && commandToken !== "analyze" && commandToken !== "review" && commandToken !== "github-pr" && commandToken !== "coverage") {
+    throw new Error(`Unknown command: ${commandToken}. Expected 'scan', 'analyze', 'review', 'github-pr', or 'coverage'.`);
   }
 
   const values = new Map<string, string>();
@@ -149,7 +151,8 @@ export function parseCliArgs(argv: string[]): CliOptions {
     maxOutputTokens,
     structuredOutput,
     ...(inputCostPerMillion !== undefined ? { inputCostPerMillion } : {}),
-    ...(outputCostPerMillion !== undefined ? { outputCostPerMillion } : {})
+    ...(outputCostPerMillion !== undefined ? { outputCostPerMillion } : {}),
+    coverageReport: values.get("coverage-report") ?? undefined
   };
 }
 
@@ -166,6 +169,7 @@ function helpText(): string {
     "  forgeiq analyze [--repo <path>] [--base <ref> --head <ref>] [--format markdown|json] [--out <path>]",
     "  forgeiq review [--repo <path>] [--base <ref> --head <ref>] [--ai --model <model>] [--api-key-env OPENAI_API_KEY] [--base-url <url>] [--max-model-calls 1..5]",
     "  forgeiq github-pr --owner <owner> --repository <repo> --pull <number> [--token-env GITHUB_TOKEN] [--format markdown|json] [--out <path>]",
+    "  forgeiq coverage [--coverage-report <path>]",
     "",
     "AI review configuration:",
     "  --ai                       Enable live specialist model review (off by default).",
@@ -179,6 +183,9 @@ function helpText(): string {
     "  --structured-output <v>    json_schema (default) or json_object.",
     "  --input-cost-per-1m <usd>  Optional input-token price per million tokens.",
     "  --output-cost-per-1m <usd> Optional output-token price per million tokens.",
+    "",
+    "Coverage configuration:",
+    "  --coverage-report <path>   Path to coverage report (LCOV or Istanbul JSON).",
     "",
     "Security: API keys are read from environment variables, never CLI values or report files.",
     "The review engine validates each model finding against changed lines and exact source evidence.",
@@ -196,6 +203,14 @@ async function run(options: CliOptions): Promise<void> {
       await writeFile(options.out, output, "utf8");
       process.stdout.write(`Wrote ${options.format} GitHub pull-request snapshot to ${options.out}\n`);
     } else process.stdout.write(output);
+    return;
+  }
+
+  if (options.command === "coverage") {
+    const resolvedPath = path.resolve(options.coverageReport ?? process.env.FORGEIQ_COVERAGE_REPORT ?? "");
+    const coverageReport = await readCoverageReport(resolvedPath);
+    const markdown = renderCoverageMarkdown(coverageReport);
+    process.stdout.write(markdown);
     return;
   }
 
@@ -227,18 +242,22 @@ async function run(options: CliOptions): Promise<void> {
         });
       })()
     : undefined;
-  const report = options.command === "review"
-    ? await reviewRepository(index, effectiveChanges, {
-        ...(options.minSeverity ? { minSeverity: options.minSeverity } : {}),
-        maxModelCalls: options.maxModelCalls,
-        ...(provider ? { provider } : {})
-      })
-    : await createRepositoryContextReport(index, effectiveChanges);
-  const output = options.format === "json"
-    ? `${JSON.stringify(report, null, 2)}\n`
-    : options.command === "review"
-      ? renderCodeReviewMarkdown(report as Awaited<ReturnType<typeof reviewRepository>>)
+  let output: string;
+  if (options.command === "review") {
+    const report = await reviewRepository(index, effectiveChanges, {
+      ...(options.minSeverity ? { minSeverity: options.minSeverity } : {}),
+      maxModelCalls: options.maxModelCalls,
+      ...(provider ? { provider } : {})
+    });
+    output = options.format === "json"
+      ? `${JSON.stringify(report, null, 2)}\n`
+      : renderCodeReviewMarkdown(report as Awaited<ReturnType<typeof reviewRepository>>);
+  } else {
+    const report = await createRepositoryContextReport(index, effectiveChanges);
+    output = options.format === "json"
+      ? `${JSON.stringify(report, null, 2)}\n`
       : renderMarkdownReport(report as Awaited<ReturnType<typeof createRepositoryContextReport>>);
+  }
 
   if (options.out) {
     await writeFile(options.out, output, "utf8");

@@ -125,7 +125,7 @@ test("maps review findings only to added lines on the RIGHT side", () => {
 });
 
 test("publishes one COMMENT review at the exact PR head and never auto-approves", async () => {
-  const calls: Array<{ url: string; method: string; body?: string }> = [];
+  const calls: Array<{ url: string; method: string; body?: string | undefined }> = [];
   const fakeFetch: GitHubReviewFetch = async (url, init) => {
     calls.push({ url, method: init.method, body: init.body });
     if (init.method === "POST") return response({ id: 77 });

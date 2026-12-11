@@ -10,17 +10,24 @@ Validate the v0.2.3 durable queue against a real PostgreSQL server and exercise 
 ## Added
 
 - PostgreSQL 16 service container in GitHub Actions verification.
-- Real integration suite applies `001_github_review_queue.sql` before running.
+- Real integration suite creates and drops a disposable database, applying the queue and fencing migrations there before running.
 - Concurrent duplicate delivery acceptance.
 - Sixteen-worker distinct-claim acceptance using PostgreSQL row locking.
 - Lease expiry recovery and stale owner acknowledgement/heartbeat rejection.
+- Same-worker lease recovery with per-claim fencing tokens that reject stale acknowledgement, heartbeat and retry attempts.
+- Same-head delivery serialization so concurrent distinct deliveries cannot publish duplicate reviews.
+- Long-review lease-loss cancellation that aborts work and never acknowledges or retries the reclaimed job.
+- Malformed-payload dead-lettering so one bad row cannot block later valid jobs.
+- Claim attempt ceilings that prevent queued jobs from exceeding `maxAttempts`.
+- `clock_timestamp()` lease arithmetic so lock-contended claims cannot commit already-expired leases.
+- Fixed failure-code allowlist so raw exception text cannot be persisted.
 - Exhausted lease dead-letter and operator replay acceptance.
 - Signed webhook → transactional enqueue → claim → review worker → mocked review publisher → queue acknowledgement.
 - `pg` is scoped to `@forgeiq/github` development dependencies; production callers still supply a compatible `PgPoolLike`.
 
 ## Verification gates
 
-- [ ] GitHub Actions PostgreSQL 16 integration suite passes (six integration scenarios).
+- [ ] GitHub Actions PostgreSQL 16 integration suite passes (eleven integration scenarios).
 - [ ] Full workspace typecheck, test and build passes.
 - [ ] No skipped PostgreSQL tests in CI.
 - [ ] Repeat concurrency suite to check for intermittent duplicate claims.

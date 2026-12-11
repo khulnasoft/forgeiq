@@ -204,6 +204,84 @@ export interface GitHubPullRequestSnapshot {
   filesTruncated: boolean;
 }
 
+export type CoverageReportFormat = "lcov" | "istanbul";
+
+export interface CoverageCounts {
+  found: number;
+  hit: number;
+}
+
+export interface CoverageLineHit {
+  line: number;
+  hits: number;
+}
+
+export interface FileCoverage {
+  path: string;
+  format: CoverageReportFormat;
+  lines: CoverageCounts;
+  statements: CoverageCounts;
+  functions: CoverageCounts;
+  branches: CoverageCounts;
+  /** Executable lines reported by the coverage tool, sorted by line number. */
+  executableLines: CoverageLineHit[];
+}
+
+export interface CoverageReport {
+  schemaVersion: "0.1.0";
+  format: CoverageReportFormat;
+  generatedAt: string;
+  files: FileCoverage[];
+  totals: {
+    lines: CoverageCounts;
+    statements: CoverageCounts;
+    functions: CoverageCounts;
+    branches: CoverageCounts;
+  };
+  warnings: string[];
+}
+
+export interface ChangedLineCoverageFile {
+  path: string;
+  status: GitChangeStatus;
+  changedLines: number;
+  executableChangedLines: number;
+  coveredChangedLines: number;
+  missedChangedLines: number;
+  nonExecutableChangedLines: number;
+  /** Changed lines in a file with no matching coverage record. */
+  unmappedChangedLines: number;
+  /** Null when the changed lines contain no known executable line. */
+  coveragePercent: number | null;
+  missedLines: number[];
+}
+
+export interface ChangedLineCoverageReport {
+  schemaVersion: "0.1.0";
+  generatedAt: string;
+  repository: {
+    root: string;
+    base: string | null;
+    head: string | null;
+  };
+  summary: {
+    changedFiles: number;
+    changedLines: number;
+    executableChangedLines: number;
+    coveredChangedLines: number;
+    missedChangedLines: number;
+    nonExecutableChangedLines: number;
+    unmappedChangedLines: number;
+    changedLineCoveragePercent: number | null;
+    overallLineCoveragePercent: number | null;
+    coveredFiles: number;
+    uncoveredFiles: number;
+    filesWithoutCoverage: number;
+  };
+  files: ChangedLineCoverageFile[];
+  warnings: string[];
+}
+
 
 export type ReviewSeverity = "critical" | "high" | "medium" | "low" | "info";
 export type ReviewCategory = "security" | "correctness" | "reliability" | "maintainability" | "testing" | "performance";

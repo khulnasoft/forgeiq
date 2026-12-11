@@ -8,6 +8,7 @@
   },
   "dependencies": {
     "@forgeiq/contracts": "workspace:*",
+    "@forgeiq/coverage": "workspace:*",
     "@forgeiq/git": "workspace:*",
     "@forgeiq/repository-intel": "workspace:*",
     "@forgeiq/github": "workspace:*",

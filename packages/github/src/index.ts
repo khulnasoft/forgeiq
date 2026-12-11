@@ -31,3 +31,18 @@ export type {
   ProcessGitHubPullRequestReviewJobOptions,
   ProcessGitHubPullRequestReviewJobResult
 } from "./worker.js";
+
+export {
+  PostgresGitHubReviewQueue,
+  GitHubReviewQueueError
+} from "./queue.js";
+export type {
+  PgConnectionLike,
+  PgPoolLike,
+  PgQueryResult,
+  GitHubReviewQueueState,
+  ClaimGitHubReviewJobOptions,
+  RetryGitHubReviewJobOptions,
+  ClaimedGitHubReviewJob,
+  DeadLetteredGitHubReviewJob
+} from "./queue.js";

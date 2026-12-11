@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.2.3 — Durable GitHub Review Queue (in progress)
+
+### Added
+
+- Added a PostgreSQL inbox/outbox adapter that persists normalized GitHub deliveries and review jobs atomically.
+- Added concurrent-safe `SKIP LOCKED` job claims, expiring leases and lease heartbeats.
+- Added bounded retry, expiry recovery, dead-letter inspection and operator-approved replay.
+- Added payload allowlisting so unexpected runtime properties such as tokens are not persisted, plus fixed failure codes instead of raw exception messages.
+
+### Verification status
+
+- Queue adapter unit tests use a scripted PostgreSQL client; they do not replace integration tests against a real PostgreSQL server.
+- PostgreSQL migration application, multi-process locking tests and full workspace verification remain release gates.
+
 ## 0.2.1 — AI Model Integration & Review Intelligence
 
 ### Added

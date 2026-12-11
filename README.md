@@ -66,6 +66,7 @@ The reviewer can run five sequential specialist passes:
 - Normalizes `pull_request` event payloads.
 - Generates GitHub App RS256 JWTs and exchanges them for short-lived installation tokens.
 - Fetches pull request metadata and paginated file patches through an injectable REST client.
+- Provides a PostgreSQL-backed webhook inbox and review-job queue with delivery deduplication, `SKIP LOCKED` leases, retries and dead-letter replay.
 - Provides `forgeiq github-pr` with environment-only token input.
 
 ## Requirements and installation
@@ -178,7 +179,7 @@ The `@forgeiq/github` package exports `verifyGitHubWebhookSignature`, `parseGitH
 - `@forgeiq/contracts` — shared versioned domain and telemetry contracts.
 - `@forgeiq/git` — read-only local Git integration.
 - `@forgeiq/repository-intel` — scanner, AST indexer, module resolver, workspace graph, cache and context report.
-- `@forgeiq/github` — webhook and GitHub REST pull-request adapters.
+- `@forgeiq/github` — webhook and GitHub REST pull-request adapters, review publishing and the optional PostgreSQL durable queue.
 - `@forgeiq/reviewer` — deterministic rules, provider adapters, specialist routing, evidence validation and reporting.
 - `@forgeiq/cli` — `forgeiq` developer CLI.
 

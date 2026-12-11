@@ -24,7 +24,7 @@ Store the App ID, private key and webhook secret in a secret manager. Do not put
 5. Implement `enqueue` using a durable unique constraint on the GitHub delivery ID. Prefer one database transaction that writes the inbox/deduplication row and an outbox job. Return `{ accepted: false }` for an already-recorded delivery.
 6. Acknowledge the webhook only after the transaction has committed. If persistence fails, return a retryable HTTP error so GitHub can redeliver it.
 
-The queue job stores the normalized event and delivery ID only. Do not put the App private key or installation token in the message.
+The queue job stores the normalized event and delivery ID only. Do not put the App private key or installation token in the message. v0.2.3 includes `PostgresGitHubReviewQueue`; apply `packages/github/migrations/001_github_review_queue.sql` and pass `enqueue: (job) => queue.enqueue(job)` to the webhook intake helper. The adapter stores the delivery inbox row and job atomically.
 
 ## Worker integration
 
@@ -68,6 +68,8 @@ The `analyze` callback is the host's integration point for isolated checkout and
 If the host needs to construct credentials itself, `createGitHubInstallationToken` can be called directly and its token supplied only to the in-process checkout/review step. The worker uses this helper by default.
 
 ## Queue reliability contract
+
+The `PostgresGitHubReviewQueue` adapter provides durable enqueue/deduplication, atomic row-lock claims with `SKIP LOCKED`, expiring leases, heartbeats, bounded retry, dead-letter listing and explicit replay. Apply its SQL migration first. The host is still responsible for worker polling/supervision and retry delay policy.
 
 The host queue must provide:
 - Durable enqueue with unique delivery IDs.

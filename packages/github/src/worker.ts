@@ -134,6 +134,13 @@ export interface ProcessGitHubPullRequestReviewJobOptions {
   /** Confirms the queue lease is still owned immediately before publication. */
   assertLease?: () => Promise<void>;
   /**
+   * PostgreSQL pool used to acquire the per-head advisory lock for serialization.
+   * When provided, the function acquires pg_advisory_lock keyed by repository/#pullRequest@headSha
+   * and releases it on completion. If omitted, no serialization guarantee is provided.
+   * The pool must implement connect() returning an object with query() and release() methods.
+   */
+  pool?: any;
+  /**
    * Analyze this exact immutable snapshot. The callback must check out snapshot.pullRequest.head.sha
    * in an isolated workspace, avoid executing untrusted PR code, and return that exact base/head SHA.
    */

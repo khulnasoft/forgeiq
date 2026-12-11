@@ -34,15 +34,29 @@ export type {
 
 export {
   PostgresGitHubReviewQueue,
-  GitHubReviewQueueError
+  GitHubReviewQueueError,
+  GITHUB_REVIEW_FAILURE_CODES,
+  githubReviewHeadKey
 } from "./queue.js";
 export type {
   PgConnectionLike,
   PgPoolLike,
   PgQueryResult,
   GitHubReviewQueueState,
+  GitHubReviewFailureCode,
   ClaimGitHubReviewJobOptions,
   RetryGitHubReviewJobOptions,
   ClaimedGitHubReviewJob,
   DeadLetteredGitHubReviewJob
 } from "./queue.js";
+
+export {
+  runGitHubReviewWorkerOnce,
+  GitHubReviewLeaseLostError
+} from "./runner.js";
+export type {
+  GitHubReviewWorkerQueue,
+  GitHubReviewWorkerExecutionContext,
+  RunGitHubReviewWorkerOnceOptions,
+  RunGitHubReviewWorkerOnceResult
+} from "./runner.js";

@@ -246,6 +246,62 @@ test("worker analyzes and publishes only the exact event head", async () => {
   if (result.status === "completed") assert.equal(result.publication.status, "published");
 });
 
+test("stops before any GitHub call when the lease signal is already aborted", async () => {
+  const { calls, dependencies } = mockDependencies();
+  const controller = new AbortController();
+  controller.abort();
+
+  await assert.rejects(
+    processGitHubPullRequestReviewJob(baseOptions(dependencies, {
+      signal: controller.signal
+    })),
+    /cancelled/i
+  );
+
+  assert.equal(calls.token, 0);
+  assert.equal(calls.fetch, 0);
+  assert.equal(calls.analyze, 0);
+  assert.equal(calls.publish, 0);
+});
+
+test("does not publish when the lease is lost after analysis", async () => {
+  const { calls, dependencies } = mockDependencies();
+  let leaseChecks = 0;
+
+  await assert.rejects(
+    processGitHubPullRequestReviewJob(baseOptions(dependencies, {
+      analyze: async () => {
+        calls.analyze += 1;
+        return review;
+      },
+      assertLease: async () => {
+        leaseChecks += 1;
+        throw new Error("lease lost");
+      }
+    })),
+    /lease lost/
+  );
+
+  assert.equal(calls.analyze, 1);
+  assert.equal(leaseChecks, 1);
+  assert.equal(calls.publish, 0);
+});
+
+test("passes the abort signal to the analyzer", async () => {
+  const { dependencies } = mockDependencies();
+  const controller = new AbortController();
+
+  const result = await processGitHubPullRequestReviewJob(baseOptions(dependencies, {
+    signal: controller.signal,
+    analyze: async ({ signal }) => {
+      assert.equal(signal, controller.signal);
+      return review;
+    }
+  }));
+
+  assert.equal(result.status, "completed");
+});
+
 test("stale webhook jobs are discarded before analysis or publication", async () => {
   const newerSnapshot = {
     ...snapshot,

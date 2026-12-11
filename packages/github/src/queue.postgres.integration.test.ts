@@ -1,7 +1,7 @@
 import { after, before, test } from "node:test";
 import assert from "node:assert/strict";
-import { createHmac } from "node:crypto";
-import { readFile } from "node:fs/promises";
+import { createHmac, randomBytes } from "node:crypto";
+import { readFile, readdir } from "node:fs/promises";
 import type { Pool } from "pg";
 import type { CodeReviewResult, GitHubPullRequestSnapshot } from "@forgeiq/contracts";
 import type { GitHubInstallationToken } from "./app-auth.js";
@@ -9,11 +9,18 @@ import {
   acceptGitHubPullRequestWebhook,
   processGitHubPullRequestReviewJob,
   type GitHubPullRequestReviewJob,
-  type GitHubPullRequestReviewWorkerDependencies
+  type GitHubPullRequestReviewWorkerDependencies,
+  type ProcessGitHubPullRequestReviewJobResult
 } from "./worker.js";
 import { PostgresGitHubReviewQueue } from "./queue.js";
+import {
+  GitHubReviewLeaseLostError,
+  runGitHubReviewWorkerOnce
+} from "./runner.js";
 
 const databaseUrl = process.env.FORGEIQ_POSTGRES_URL;
+let adminPool: Pool | undefined;
+let disposableDatabaseName: string | undefined;
 let pool: Pool | undefined;
 let queue: PostgresGitHubReviewQueue | undefined;
 const webhookSecret = "forgeiq-postgres-integration-secret";
@@ -28,10 +35,47 @@ function requiredQueue(): PostgresGitHubReviewQueue {
   return queue;
 }
 
+function quoteIdentifier(value: string): string {
+  return '"' + value.replaceAll('"', '""') + '"';
+}
+
+function databaseUrlFor(baseUrl: string, name: string): string {
+  const url = new URL(baseUrl);
+  url.pathname = "/" + name;
+  return url.toString();
+}
+
 async function resetTables(): Promise<void> {
-  await requiredPool().query(
+  const target = requiredPool();
+  const database = disposableDatabaseName;
+  if (!database) {
+    throw new Error("Refusing to truncate tables outside the disposable integration test database.");
+  }
+  const current = await target.query<{ current_database: string }>(
+    "SELECT current_database() AS current_database"
+  );
+  if (current.rows[0]?.current_database !== database) {
+    throw new Error(
+      "Refusing to truncate tables in database " + String(current.rows[0]?.current_database) +
+      "; PostgreSQL integration tests must use disposable database " + database + "."
+    );
+  }
+  await target.query(
     "TRUNCATE forgeiq_github_review_jobs, forgeiq_github_webhook_deliveries RESTART IDENTITY CASCADE"
   );
+}
+
+async function dropDisposableDatabase(): Promise<void> {
+  const database = disposableDatabaseName;
+  const admin = adminPool;
+  if (!admin) return;
+  disposableDatabaseName = undefined;
+  adminPool = undefined;
+  try {
+    if (database) await admin.query("DROP DATABASE IF EXISTS " + quoteIdentifier(database));
+  } finally {
+    await admin.end();
+  }
 }
 
 function reviewJob(deliveryId: string): GitHubPullRequestReviewJob {
@@ -151,18 +195,47 @@ function reviewFor(delivery: GitHubPullRequestReviewJob): CodeReviewResult {
 before(async () => {
   if (!databaseUrl) return;
   const { Pool: PostgresPool } = await import("pg");
-  pool = new PostgresPool({ connectionString: databaseUrl, max: 16 });
-  const migration = await readFile(
-    new URL("../migrations/001_github_review_queue.sql", import.meta.url),
-    "utf8"
-  );
-  await pool.query(migration);
-  queue = new PostgresGitHubReviewQueue(pool);
-  await resetTables();
+  adminPool = new PostgresPool({ connectionString: databaseUrl, max: 1 });
+  const databaseName = "forgeiq_it_" + process.pid + "_" + randomBytes(8).toString("hex");
+  try {
+    await adminPool.query("CREATE DATABASE " + quoteIdentifier(databaseName));
+    disposableDatabaseName = databaseName;
+    pool = new PostgresPool({
+      connectionString: databaseUrlFor(databaseUrl, databaseName),
+      max: 16
+    });
+    const migrationsDirectory = new URL("../migrations/", import.meta.url);
+    const migrationFiles = (await readdir(migrationsDirectory))
+      .filter((file) => file.endsWith(".sql"))
+      .sort();
+    for (const migrationFile of migrationFiles) {
+      await pool.query(await readFile(new URL(migrationFile, migrationsDirectory), "utf8"));
+    }
+    queue = new PostgresGitHubReviewQueue(pool);
+    await resetTables();
+  } catch (error) {
+    try {
+      await pool?.end();
+    } catch {
+      // Preserve the original setup error.
+    }
+    pool = undefined;
+    try {
+      await dropDisposableDatabase();
+    } catch {
+      // Preserve the original setup error.
+    }
+    throw error;
+  }
 });
 
 after(async () => {
-  await pool?.end();
+  try {
+    await pool?.end();
+  } finally {
+    pool = undefined;
+    await dropDisposableDatabase();
+  }
 });
 
 const integrationTest = (name: string, run: () => Promise<void>) => {
@@ -209,9 +282,71 @@ integrationTest("allows multiple real PostgreSQL workers to claim distinct jobs 
   assert.equal(new Set(claimed.map(({ item }) => item.deliveryId)).size, total);
 
   const acknowledgements = await Promise.all(
-    claimed.map(({ item, workerId }) => adapter.ack(item.id, workerId))
+    claimed.map(({ item, workerId }) => adapter.ack(item.id, workerId, item.fencingToken))
   );
   assert.ok(acknowledgements.every(Boolean));
+});
+
+integrationTest("dead-letters a malformed payload and claims the next valid job", async () => {
+  await resetTables();
+  const adapter = requiredQueue();
+  const target = requiredPool();
+  await target.query(
+    "INSERT INTO forgeiq_github_webhook_deliveries (delivery_id) VALUES ($1)",
+    ["malformed-payload"]
+  );
+  await target.query(
+    `INSERT INTO forgeiq_github_review_jobs (delivery_id, payload)
+     VALUES ($1, $2::jsonb)`,
+    ["malformed-payload", JSON.stringify({ schemaVersion: "unsupported" })]
+  );
+  await adapter.enqueue(reviewJob("valid-after-malformed"));
+
+  const claim = await adapter.claim("malformed-skip-worker");
+
+  assert.ok(claim);
+  assert.equal(claim.deliveryId, "valid-after-malformed");
+  const malformed = await target.query<{ state: string; last_error_code: string | null }>(
+    `SELECT state, last_error_code FROM forgeiq_github_review_jobs WHERE delivery_id = $1`,
+    ["malformed-payload"]
+  );
+  assert.equal(malformed.rows[0]?.state, "dead_letter");
+  assert.equal(malformed.rows[0]?.last_error_code, "INVALID_JOB");
+
+  const deadLetters = await adapter.listDeadLetters();
+  const deadLetter = deadLetters.find((item) => item.deliveryId === "malformed-payload");
+  assert.ok(deadLetter);
+  assert.equal(deadLetter.job, null);
+  assert.equal(deadLetter.invalidPayload, true);
+});
+
+integrationTest("does not claim queued jobs at or above the claim attempt limit", async () => {
+  await resetTables();
+  const adapter = requiredQueue();
+  const target = requiredPool();
+  await adapter.enqueue(reviewJob("queued-over-limit"));
+  await target.query(
+    "UPDATE forgeiq_github_review_jobs SET attempts = 5 WHERE delivery_id = $1",
+    ["queued-over-limit"]
+  );
+
+  assert.equal(await adapter.claim("over-limit-worker", { maxAttempts: 5 }), null);
+  const blocked = await target.query<{ state: string; attempts: number }>(
+    "SELECT state, attempts FROM forgeiq_github_review_jobs WHERE delivery_id = $1",
+    ["queued-over-limit"]
+  );
+  assert.equal(blocked.rows[0]?.state, "queued");
+  assert.equal(blocked.rows[0]?.attempts, 5);
+
+  await adapter.enqueue(reviewJob("queued-at-limit-minus-one"));
+  await target.query(
+    "UPDATE forgeiq_github_review_jobs SET attempts = 4 WHERE delivery_id = $1",
+    ["queued-at-limit-minus-one"]
+  );
+  const claim = await adapter.claim("at-limit-worker", { maxAttempts: 5 });
+  assert.ok(claim);
+  assert.equal(claim.deliveryId, "queued-at-limit-minus-one");
+  assert.equal(claim.attempts, 5);
 });
 
 integrationTest("recovers an expired lease and rejects the former worker's acknowledgement", async () => {
@@ -221,22 +356,49 @@ integrationTest("recovers an expired lease and rejects the former worker's ackno
 
   const first = await adapter.claim("worker-original", { leaseMs: 60_000 });
   assert.ok(first);
-  assert.equal(await adapter.ack(first.id, "worker-not-owner"), false);
+  assert.equal(await adapter.ack(first.id, "worker-not-owner", first.fencingToken), false);
 
   await requiredPool().query(
     "UPDATE forgeiq_github_review_jobs SET locked_until = NOW() - INTERVAL '1 second' WHERE id = $1",
     [first.id]
   );
 
-  assert.equal(await adapter.ack(first.id, "worker-original"), false);
-  assert.equal(await adapter.heartbeat(first.id, "worker-original"), false);
+  assert.equal(await adapter.ack(first.id, "worker-original", first.fencingToken), false);
+  assert.equal(await adapter.heartbeat(first.id, "worker-original", first.fencingToken), false);
 
   const recovered = await adapter.claim("worker-recovery", { leaseMs: 60_000 });
   assert.ok(recovered);
   assert.equal(recovered.id, first.id);
   assert.equal(recovered.attempts, 2);
-  assert.equal(await adapter.ack(recovered.id, "worker-original"), false);
-  assert.equal(await adapter.ack(recovered.id, "worker-recovery"), true);
+  assert.equal(await adapter.ack(recovered.id, "worker-original", first.fencingToken), false);
+  assert.equal(await adapter.ack(recovered.id, "worker-recovery", recovered.fencingToken), true);
+});
+
+integrationTest("rejects a stale attempt when the same worker reclaims an expired lease", async () => {
+  await resetTables();
+  const adapter = requiredQueue();
+  await adapter.enqueue(reviewJob("same-worker-recovery"));
+
+  const first = await adapter.claim("reused-worker", { leaseMs: 60_000 });
+  assert.ok(first);
+  await requiredPool().query(
+    "UPDATE forgeiq_github_review_jobs SET locked_until = NOW() - INTERVAL '1 second' WHERE id = $1",
+    [first.id]
+  );
+
+  const replacement = await adapter.claim("reused-worker", { leaseMs: 60_000 });
+  assert.ok(replacement);
+  assert.equal(replacement.id, first.id);
+  assert.notEqual(replacement.fencingToken, first.fencingToken);
+
+  assert.equal(await adapter.heartbeat(first.id, "reused-worker", first.fencingToken), false);
+  assert.equal(await adapter.ack(first.id, "reused-worker", first.fencingToken), false);
+  assert.equal(await adapter.retry(first.id, "reused-worker", first.fencingToken, "STALE_ATTEMPT", {
+    maxAttempts: 5,
+    delayMs: 0
+  }), "lease_lost");
+
+  assert.equal(await adapter.ack(replacement.id, "reused-worker", replacement.fencingToken), true);
 });
 
 integrationTest("dead-letters expired exhausted leases and supports operator replay", async () => {
@@ -260,9 +422,8 @@ integrationTest("dead-letters expired exhausted leases and supports operator rep
   const replay = await adapter.claim("worker-replay", { maxAttempts: 1 });
   assert.ok(replay);
   assert.equal(replay.attempts, 1);
-  assert.equal(await adapter.ack(replay.id, "worker-replay"), true);
+  assert.equal(await adapter.ack(replay.id, "worker-replay", replay.fencingToken), true);
 });
-
 
 integrationTest("reschedules transient failures and dead-letters after the attempt ceiling", async () => {
   await resetTables();
@@ -271,7 +432,7 @@ integrationTest("reschedules transient failures and dead-letters after the attem
 
   const first = await adapter.claim("retry-worker", { maxAttempts: 2 });
   assert.ok(first);
-  assert.equal(await adapter.retry(first.id, "retry-worker", "GITHUB_RATE_LIMIT", {
+  assert.equal(await adapter.retry(first.id, "retry-worker", first.fencingToken, "GITHUB_RATE_LIMIT", {
     maxAttempts: 2,
     delayMs: 0
   }), "queued");
@@ -279,7 +440,7 @@ integrationTest("reschedules transient failures and dead-letters after the attem
   const second = await adapter.claim("retry-worker", { maxAttempts: 2 });
   assert.ok(second);
   assert.equal(second.attempts, 2);
-  assert.equal(await adapter.retry(second.id, "retry-worker", "GITHUB_RATE_LIMIT", {
+  assert.equal(await adapter.retry(second.id, "retry-worker", second.fencingToken, "GITHUB_RATE_LIMIT", {
     maxAttempts: 2,
     delayMs: 0
   }), "dead_letter");
@@ -315,50 +476,138 @@ integrationTest("runs a signed webhook through PostgreSQL queue, review worker a
   });
   assert.equal(duplicate.status, "duplicate");
 
-  const claim = await adapter.claim("e2e-worker");
-  assert.ok(claim);
-  const snapshot = snapshotFor(claim.job);
-  const review = reviewFor(claim.job);
   const calls = { analyze: 0, publish: 0 };
-  const dependencies: GitHubPullRequestReviewWorkerDependencies = {
-    createInstallationToken: async (): Promise<GitHubInstallationToken> => ({
-      token: "ephemeral-installation-token",
-      expiresAt: "2026-12-11T01:00:00.000Z",
-      permissions: { contents: "read", pull_requests: "write" }
-    }),
-    fetchPullRequest: async () => snapshot,
-    publishReview: async () => {
-      calls.publish += 1;
-      return {
-        status: "published",
-        reviewId: 7001,
-        headSha: claim.job.event.pullRequest.headSha,
-        commentsPosted: 0,
-        findingsSkipped: 0
+  const run = await runGitHubReviewWorkerOnce({
+    queue: adapter,
+    workerId: "e2e-worker",
+    process: async (job, lease) => {
+      const snapshot = snapshotFor(job);
+      const review = reviewFor(job);
+      const dependencies: GitHubPullRequestReviewWorkerDependencies = {
+        createInstallationToken: async (): Promise<GitHubInstallationToken> => ({
+          token: "ephemeral-installation-token",
+          expiresAt: "2026-12-11T01:00:00.000Z",
+          permissions: { contents: "read", pull_requests: "write" }
+        }),
+        fetchPullRequest: async () => snapshot,
+        publishReview: async () => {
+          calls.publish += 1;
+          return {
+            status: "published",
+            reviewId: 7001,
+            headSha: job.event.pullRequest.headSha,
+            commentsPosted: 0,
+            findingsSkipped: 0
+          };
+        }
       };
-    }
-  };
 
-  const processed = await processGitHubPullRequestReviewJob({
-    job: claim.job,
-    appId: "12345",
-    privateKey: "not-used-by-test-token-adapter",
-    publisherLogin: "forgeiq-app[bot]",
-    dependencies,
-    analyze: async () => {
-      calls.analyze += 1;
-      return review;
+      return processGitHubPullRequestReviewJob({
+        job,
+        appId: "12345",
+        privateKey: "not-used-by-test-token-adapter",
+        publisherLogin: "forgeiq-app[bot]",
+        dependencies,
+        signal: lease.signal,
+        assertLease: lease.assertLease,
+        analyze: async (input) => {
+          assert.equal(input.signal, lease.signal);
+          calls.analyze += 1;
+          return review;
+        }
+      });
     }
   });
 
-  assert.equal(processed.status, "completed");
+  assert.equal(run.status, "completed");
+  assert.equal((run.result as ProcessGitHubPullRequestReviewJobResult).status, "completed");
   assert.equal(calls.analyze, 1);
   assert.equal(calls.publish, 1);
-  assert.equal(await adapter.ack(claim.id, "e2e-worker"), true);
 
   const finalState = await requiredPool().query<{ state: string }>(
     "SELECT state FROM forgeiq_github_review_jobs WHERE id = $1",
-    [claim.id]
+    [run.claim.id]
   );
   assert.equal(finalState.rows[0]?.state, "completed");
+});
+
+integrationTest("serializes distinct deliveries for the same pull-request head", async () => {
+  await resetTables();
+  const adapter = requiredQueue();
+  await Promise.all([
+    adapter.enqueue(reviewJob("same-head-delivery-a")),
+    adapter.enqueue(reviewJob("same-head-delivery-b"))
+  ]);
+
+  let inFlight = 0;
+  let maxInFlight = 0;
+  const processed: string[] = [];
+  const process = async (job: GitHubPullRequestReviewJob, lease: { assertLease(): Promise<void> }) => {
+    inFlight += 1;
+    maxInFlight = Math.max(maxInFlight, inFlight);
+    try {
+      await lease.assertLease();
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      processed.push(job.deliveryId);
+      return job.deliveryId;
+    } finally {
+      inFlight -= 1;
+    }
+  };
+
+  const results = await Promise.all([
+    runGitHubReviewWorkerOnce({ queue: adapter, workerId: "same-head-worker-a", process }),
+    runGitHubReviewWorkerOnce({ queue: adapter, workerId: "same-head-worker-b", process })
+  ]);
+
+  assert.ok(results.every((result) => result.status === "completed"));
+  assert.equal(maxInFlight, 1);
+  assert.deepEqual(processed.sort(), ["same-head-delivery-a", "same-head-delivery-b"]);
+});
+
+integrationTest("aborts a long review after lease loss without retrying the reclaimed job", async () => {
+  await resetTables();
+  const adapter = requiredQueue();
+  await adapter.enqueue(reviewJob("long-review-lease-loss"));
+
+  let observedAbort = false;
+  await assert.rejects(
+    runGitHubReviewWorkerOnce({
+      queue: adapter,
+      workerId: "long-review-worker",
+      leaseMs: 1_000,
+      heartbeatIntervalMs: 25,
+      process: async (_job, lease) => {
+        await requiredPool().query(
+          "UPDATE forgeiq_github_review_jobs SET locked_until = NOW() - INTERVAL '1 second'"
+        );
+        await new Promise<void>((resolve) => {
+          if (lease.signal.aborted) {
+            observedAbort = true;
+            resolve();
+            return;
+          }
+          lease.signal.addEventListener("abort", () => {
+            observedAbort = true;
+            resolve();
+          }, { once: true });
+        });
+        throw lease.signal.reason ?? new Error("lease cancelled");
+      }
+    }),
+    GitHubReviewLeaseLostError
+  );
+
+  assert.equal(observedAbort, true);
+  const row = await requiredPool().query<{
+    state: string;
+    attempts: number;
+    last_error_code: string | null;
+  }>(
+    "SELECT state, attempts, last_error_code FROM forgeiq_github_review_jobs WHERE delivery_id = $1",
+    ["long-review-lease-loss"]
+  );
+  assert.equal(row.rows[0]?.state, "leased");
+  assert.equal(row.rows[0]?.attempts, 1);
+  assert.equal(row.rows[0]?.last_error_code, null);
 });

@@ -4,8 +4,15 @@
 
 ### Added
 
-- Added six real PostgreSQL integration scenarios for concurrent delivery deduplication, multi-worker claims, lease recovery, retry budgets, dead-letter replay and webhook-to-review orchestration.
-- Updated GitHub Actions verification to run against a PostgreSQL 16 service container.
+- Added eleven real PostgreSQL integration scenarios for concurrent delivery deduplication, multi-worker claims, lease recovery, same-worker fencing, same-head serialization, lease-loss cancellation, malformed-payload dead-lettering, claim attempt ceilings, retry budgets, dead-letter replay and webhook-to-review orchestration.
+- Added per-claim fencing tokens so stale attempts cannot acknowledge, heartbeat or retry a replacement lease that reuses the same worker ID.
+- Added `runGitHubReviewWorkerOnce`, which heartbeats while processing, aborts work on lease loss and never acknowledges or retries a reclaimed job.
+- Dead-letter malformed stored payloads as `INVALID_JOB` so one bad row cannot block later valid jobs.
+- Enforced `attempts < maxAttempts` for queued jobs and used `clock_timestamp()` for lease expiry so delayed claims cannot commit already-expired leases.
+- Serialized review processing and publication by repository/pull-request/head with a PostgreSQL advisory lock.
+- Restricted persisted retry reasons to the exported `GITHUB_REVIEW_FAILURE_CODES` allowlist instead of accepting any uppercase string.
+- Integration tests create and drop a disposable database instead of truncating the configured database.
+- Updated GitHub Actions verification to run against a PostgreSQL 16 service container and pass `FORGEIQ_POSTGRES_URL` through Turbo's strict environment filtering.
 - Added a scoped `pg` development dependency for the integration test transport; the production library continues to accept a host-provided pool through its structural interface.
 
 ### Verification status

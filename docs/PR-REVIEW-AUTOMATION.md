@@ -73,6 +73,8 @@ Subscribe to `pull_request` actions `opened`, `synchronize`, `reopened`, and `re
 
 ## Host deployment requirements
 
+ForgeIQ ships the optional `PostgresGitHubReviewQueue` adapter and migrations, but the host still provisions the database, supplies the pool, runs the webhook server and supervises workers. Hosts that do not use the PostgreSQL adapter must provide an equivalent durable-intake and fenced-lease backend.
+
 - HTTPS webhook endpoint, raw-body support and request-size limits.
 - Durable unique delivery-ID constraint plus transactional inbox/outbox or equivalent.
 - At-least-once durable queue with atomic claims/leases, bounded retries, jittered backoff and dead-letter handling.
@@ -92,10 +94,11 @@ Subscribe to `pull_request` actions `opened`, `synchronize`, `reopened`, and `re
 
 ## PostgreSQL durable queue (v0.2.3)
 
-Apply the migration before creating the adapter:
+Apply the migrations before creating the adapter:
 
 ```bash
 psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f packages/github/migrations/001_github_review_queue.sql
+psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f packages/github/migrations/002_github_review_queue_fencing.sql
 ```
 
 Use the host's existing PostgreSQL pool (no database driver is bundled by ForgeIQ):
@@ -105,9 +108,12 @@ import { Pool } from "pg";
 import {
   PostgresGitHubReviewQueue,
   acceptGitHubPullRequestWebhook,
-  processGitHubPullRequestReviewJob
+  processGitHubPullRequestReviewJob,
+  runGitHubReviewWorkerOnce
 } from "@forgeiq/github";
 
+// The pool needs at least two connections because a per-head advisory lock is held
+// on a dedicated connection while the worker heartbeats and acknowledges the job.
 const pool = new Pool({ connectionString: process.env.DATABASE_URL });
 const queue = new PostgresGitHubReviewQueue(pool);
 
@@ -124,39 +130,43 @@ const accepted = await acceptGitHubPullRequestWebhook({
 // In a supervised worker process:
 async function runWorkerOnce() {
   const workerId = process.env.WORKER_ID ?? "forgeiq-worker-1";
-  const claimed = await queue.claim(workerId, { leaseMs: 120_000, maxAttempts: 5 });
-  if (!claimed) return null;
-
-  try {
-    const result = await processGitHubPullRequestReviewJob({
-      job: claimed.job,
-      appId: secrets.githubAppId,
-      privateKey: secrets.githubAppPrivateKey,
-      publisherLogin: secrets.githubAppLogin,
-      analyze: runExactCommitReview
-    });
-    const acked = await queue.ack(claimed.id, workerId);
-    if (!acked) throw new Error("Queue lease was lost before acknowledgement");
-    return result;
-  } catch {
-    // Map exception classes to fixed codes. Never persist raw exception text or credentials.
-    await queue.retry(claimed.id, workerId, "WORKER_FAILURE", {
-      maxAttempts: 5,
-      delayMs: 30_000
-    });
-    throw new Error("PR review queue job failed; the durable queue recorded the retry.");
-  }
+  return runGitHubReviewWorkerOnce({
+    queue,
+    workerId,
+    leaseMs: 120_000,
+    heartbeatIntervalMs: 30_000,
+    retryDelayMs: 30_000,
+    // Return one of GITHUB_REVIEW_FAILURE_CODES. Never derive a code from raw exception text.
+    failureCode: () => "WORKER_FAILURE",
+    process: (job, { signal, assertLease }) =>
+      processGitHubPullRequestReviewJob({
+        job,
+        appId: secrets.githubAppId,
+        privateKey: secrets.githubAppPrivateKey,
+        publisherLogin: secrets.githubAppLogin,
+        signal,
+        assertLease,
+        analyze: runExactCommitReview
+      })
+  });
 }
 ```
+
+`runGitHubReviewWorkerOnce` heartbeats the fenced lease while `process` runs and aborts `signal` if ownership is lost. The worker checks `signal` before publishing. `runExactCommitReview` must also observe the supplied signal so a long checkout or analysis stops promptly; the runner never acknowledges or retries after lease loss. The queue serializes processing and publication for the same repository/pull-request/head with a PostgreSQL advisory lock, so distinct deliveries for one head cannot publish concurrently.
 
 ### Queue guarantees
 
 - `enqueue` writes the delivery inbox and job payload in one transaction. The delivery primary key plus job unique constraint prevents a duplicate delivery from creating another job.
-- `claim` uses `FOR UPDATE SKIP LOCKED` and a lease owner/expiry, so concurrent workers claim different rows. An expired lease can be reclaimed.
+- `claim` uses `FOR UPDATE SKIP LOCKED` and a lease owner/expiry, so concurrent workers claim different rows. An expired lease can be reclaimed. Queued jobs are eligible only while `attempts < maxAttempts`, and every successful claim increments the attempt counter.
+- A queued row whose stored payload fails validation is dead-lettered as `INVALID_JOB` and the same poll continues to the next valid job instead of leaving the malformed row at the head of the queue forever.
+- Lease expiry uses `clock_timestamp()`, so a claim delayed by lock contention cannot receive an expiry that has already passed when the transaction commits.
+- Each claim receives a unique fencing token. `heartbeat`, `ack` and `retry` must present the `fencingToken` returned by `claim`; stale attempts cannot act on a replacement lease even when they reuse the same worker ID.
 - `heartbeat` extends a still-owned lease. `ack` and `retry` are rejected after lease expiry or when another worker owns the lease.
-- `retry` stores only a bounded uppercase failure code, never raw exception messages. It reschedules with a host-selected delay or moves the job to `dead_letter` at the attempt limit.
+- `runGitHubReviewWorkerOnce` heartbeats during processing, aborts the job signal when ownership is lost, and never acknowledges or retries a reclaimed job.
+- `withReviewHeadLock` serializes processing/publication for one repository, pull request and head SHA. Distinct deliveries for the same head run one at a time, so the publisher's duplicate check cannot race with another worker.
+- `retry` accepts only a code from the exported `GITHUB_REVIEW_FAILURE_CODES` allowlist, never raw exception text. It reschedules with a host-selected delay or moves the job to `dead_letter` at the attempt limit.
 - An expired job at its attempt limit is dead-lettered during the next claim poll.
 - `listDeadLetters` supports operator inspection; `requeueDeadLetter` explicitly replays an item and resets its attempt count.
 - Completed and dead-letter records are retained; archive/retention policy is a host operations decision.
 
-The adapter is PostgreSQL-specific and depends only on a small structural `PgPoolLike` interface, allowing the host to provide a compatible pool. Apply the migration before use. The v0.2.4 CI suite runs real integration tests against PostgreSQL 16, including concurrent workers and lease recovery. Production rollout should still validate the exact PostgreSQL version, connection-pool settings and transaction policy used by the deployment. The suite mocks GitHub REST calls and does not submit real reviews.
+The adapter is PostgreSQL-specific and depends only on a small structural `PgPoolLike` interface, allowing the host to provide a compatible pool. Apply the migrations before use. The v0.2.4 CI suite runs real integration tests against PostgreSQL 16, including concurrent workers and lease recovery. Production rollout should still validate the exact PostgreSQL version, connection-pool settings and transaction policy used by the deployment. The suite mocks GitHub REST calls and does not submit real reviews.

@@ -10,6 +10,9 @@
       "path": "../../packages/contracts"
     },
     {
+      "path": "../../packages/coverage"
+    },
+    {
       "path": "../../packages/git"
     },
     {

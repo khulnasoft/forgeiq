@@ -1,7 +1,7 @@
 # ForgeIQ v0.2.4 — PostgreSQL Acceptance & Multi-worker Reliability
 
 **Status:** implementation in progress  
-**Branch:** \`feat/v0.2.4-postgres-queue-acceptance\`
+**Branch:** `feat/v0.2.4-postgres-queue-acceptance`
 
 ## Scope
 
@@ -10,13 +10,13 @@ Validate the v0.2.3 durable queue against a real PostgreSQL server and exercise 
 ## Added
 
 - PostgreSQL 16 service container in GitHub Actions verification.
-- Real integration suite applies \`001_github_review_queue.sql\` before running.
+- Real integration suite applies `001_github_review_queue.sql` before running.
 - Concurrent duplicate delivery acceptance.
 - Sixteen-worker distinct-claim acceptance using PostgreSQL row locking.
 - Lease expiry recovery and stale owner acknowledgement/heartbeat rejection.
 - Exhausted lease dead-letter and operator replay acceptance.
 - Signed webhook → transactional enqueue → claim → review worker → mocked review publisher → queue acknowledgement.
-- \`pg\` is scoped to \`@forgeiq/github\` development dependencies; production callers still supply a compatible \`PgPoolLike\`.
+- `pg` is scoped to `@forgeiq/github` development dependencies; production callers still supply a compatible `PgPoolLike`.
 
 ## Verification gates
 
